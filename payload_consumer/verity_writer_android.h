@@ -23,11 +23,6 @@
 #include <verity/hash_tree_builder.h>
 #include <base/logging.h>
 #include <base/posix/eintr_wrapper.h>
-#include <fec/ecc.h>
-extern "C" {
-#include <fec.h>
-}
-
 #include "payload_consumer/file_descriptor.h"
 #include "update_engine/payload_consumer/cached_file_descriptor.h"
 #include "update_engine/payload_consumer/verity_writer_interface.h"
@@ -41,8 +36,7 @@ enum class EncodeFECStep {
 };
 class IncrementalEncodeFEC {
  public:
-  IncrementalEncodeFEC()
-      : rs_char_(nullptr, &free_rs_char), cache_fd_(nullptr, 1 * (1 << 20)) {}
+  IncrementalEncodeFEC() : cache_fd_(nullptr, 1 * (1 << 20)) {}
   // Initialize all member variables needed to performe FEC Computation
   bool Init(const uint64_t _data_offset,
             const uint64_t _data_size,
@@ -58,13 +52,15 @@ class IncrementalEncodeFEC {
   double ReportProgress() const;
 
  private:
-  brillo::Blob rs_blocks_;
+  brillo::Blob scratch_;
   brillo::Blob buffer_;
   brillo::Blob fec_;
   brillo::Blob fec_read_;
+  brillo::Blob coefficients_;
   EncodeFECStep current_step_;
   uint64_t current_round_;
   uint64_t num_rounds_;
+  uint64_t batch_rounds_;
   FileDescriptor* read_fd_;
   FileDescriptor* write_fd_;
   uint64_t data_offset_;
@@ -75,7 +71,6 @@ class IncrementalEncodeFEC {
   uint64_t block_size_;
   uint64_t rs_n_;
   bool verify_mode_;
-  std::unique_ptr<void, decltype(&free_rs_char)> rs_char_;
   UnownedCachedFileDescriptor cache_fd_;
 };
 

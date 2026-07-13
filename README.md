@@ -1,5 +1,21 @@
 # Chrome OS Update Process
 
+> This fork experiments with a portable C++23 batched Reed-Solomon encoder for
+> Android verity FEC. It fuses interleaved reads with encoding, processes many
+> independent codewords in a structure-of-arrays layout, and keeps a generic
+> runtime-roots path alongside the optimized two-root path. The standalone
+> differential benchmarks compare every result with libfec:
+>
+> ```sh
+> cmake -S benchmarks -B out/fec-bench -DCMAKE_CXX_COMPILER=clang++
+> cmake --build out/fec-bench -j
+> ./out/fec-bench/verity_fec_round_benchmark
+> ./out/fec-bench/verity_fec_runtime_roots_benchmark
+> ```
+>
+> Reported memory and `pread` rates use warm page-cache data and are not storage
+> device throughput.
+
 [TOC]
 
 System updates in more modern operating systems like Chrome OS and Android are

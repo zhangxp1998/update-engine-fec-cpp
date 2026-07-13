@@ -18,14 +18,206 @@
 
 #include <fcntl.h>
 
+#include <array>
+#include <cstring>
+#include <numeric>
+#include <span>
+
 #include <brillo/secure_blob.h>
+#include <fec/ecc.h>
+extern "C" {
+#include <fec.h>
+}
 #include <gtest/gtest.h>
 
 #include "update_engine/common/test_utils.h"
 #include "update_engine/common/utils.h"
 #include "update_engine/payload_consumer/file_descriptor.h"
+#include "update_engine/payload_consumer/verity_fec_round.h"
 
 namespace chromeos_update_engine {
+
+TEST(EncodeFecRoundTest, InjectedReadAndEncode) {
+  brillo::Blob input(20);
+  std::iota(input.begin(), input.end(), 0);
+  brillo::Blob rs_blocks(4 * 3);
+  brillo::Blob read_buffer(4);
+  brillo::Blob fec(2 * 4 * 2);
+  brillo::Blob encoded_inputs;
+  size_t read_calls = 0;
+  FecRoundConfig config = {
+      .data_size = input.size(),
+      .input_offset = 0,
+      .input_stride = 8,
+      .codeword_count = 4,
+      .rs_n = 3,
+      .fec_roots = 2,
+  };
+
+  auto read = [&](uint64_t offset, std::span<uint8_t> buffer) {
+    EXPECT_LE(offset + buffer.size(), input.size());
+    memcpy(buffer.data(), input.data() + offset, buffer.size());
+    ++read_calls;
+    return true;
+  };
+  auto encode = [&](std::span<uint8_t> data,
+                    std::span<uint8_t> parity) {
+    encoded_inputs.insert(encoded_inputs.end(), data.begin(), data.end());
+    parity[0] = data[0] ^ data[1];
+    parity[1] = data[2];
+  };
+
+  ASSERT_TRUE(EncodeFecRound(config,
+                             rs_blocks,
+                             read_buffer,
+                             fec,
+                             read,
+                             encode));
+  config.input_offset = 4;
+  ASSERT_TRUE(EncodeFecRound(config,
+                             rs_blocks,
+                             read_buffer,
+                             std::span(fec).subspan(8),
+                             read,
+                             encode));
+
+  const brillo::Blob expected_inputs = {
+      0, 8, 16, 1, 9, 17, 2, 10, 18, 3, 11, 19,
+      4, 12, 0,  5, 13, 0,  6, 14, 0,  7, 15, 0,
+  };
+  EXPECT_EQ(expected_inputs, encoded_inputs);
+  EXPECT_EQ(5U, read_calls);
+}
+
+TEST(EncodeFecRoundTest, Roots2BatchMatchesLibfec) {
+  constexpr size_t block_size = 17;
+  constexpr size_t roots = 2;
+  constexpr size_t rs_n = 255 - roots;
+  constexpr size_t rounds = 2;
+  brillo::Blob input(300 * block_size);
+  std::iota(input.begin(), input.end(), 0);
+  brillo::Blob rs_blocks(block_size * rs_n);
+  brillo::Blob read_buffer(block_size);
+  brillo::Blob batch_read_buffer(rounds * block_size);
+  brillo::Blob batch_scratch(rounds * block_size * roots);
+  brillo::Blob expected(rounds * block_size * roots);
+  brillo::Blob actual(expected.size());
+  std::unique_ptr<void, decltype(&free_rs_char)> rs(
+      init_rs_char(FEC_PARAMS(roots)), &free_rs_char);
+  ASSERT_NE(nullptr, rs.get());
+
+  auto read = [&](uint64_t offset, std::span<uint8_t> buffer) {
+    memcpy(buffer.data(), input.data() + offset, buffer.size());
+    return true;
+  };
+  auto encode = [&](std::span<uint8_t> data,
+                    std::span<uint8_t> parity) {
+    encode_rs_char(rs.get(), data.data(), parity.data());
+  };
+  for (size_t round = 0; round < rounds; ++round) {
+    const FecRoundConfig config = {
+        .data_size = input.size(),
+        .input_offset = round * block_size,
+        .input_stride = rounds * block_size,
+        .codeword_count = block_size,
+        .rs_n = rs_n,
+        .fec_roots = roots,
+    };
+    ASSERT_TRUE(EncodeFecRound(config,
+                               rs_blocks,
+                               read_buffer,
+                               std::span(expected).subspan(
+                                   round * block_size * roots),
+                               read,
+                               encode));
+  }
+  const FecRoundConfig batch_config = {
+      .data_size = input.size(),
+      .input_offset = 0,
+      .input_stride = rounds * block_size,
+      .codeword_count = rounds * block_size,
+      .rs_n = rs_n,
+      .fec_roots = roots,
+  };
+  auto batch_parity = std::span(batch_scratch);
+  ASSERT_TRUE(EncodeFecBatchRoots2(
+      batch_config,
+      batch_read_buffer,
+      batch_parity.first(batch_config.codeword_count),
+      batch_parity.subspan(batch_config.codeword_count,
+                           batch_config.codeword_count),
+      actual,
+      read));
+  EXPECT_EQ(expected, actual);
+}
+
+TEST(EncodeFecRoundTest, RuntimeRootsBatchMatchesLibfec) {
+  constexpr size_t block_size = 17;
+  constexpr size_t rounds = 2;
+  constexpr std::array<size_t, 13> roots_values = {
+      1, 2, 3, 4, 7, 8, 16, 31, 32, 64, 127, 128, 254};
+
+  for (const size_t roots : roots_values) {
+    SCOPED_TRACE(roots);
+    const size_t rs_n = 255 - roots;
+    const size_t data_blocks =
+        rounds * rs_n - (rs_n > 1 ? 1 : 0);
+    brillo::Blob input(data_blocks * block_size);
+    std::iota(input.begin(), input.end(), 0);
+    brillo::Blob rs_blocks(block_size * rs_n);
+    brillo::Blob read_buffer(block_size);
+    brillo::Blob batch_read_buffer(rounds * block_size);
+    brillo::Blob parity(rounds * block_size * roots);
+    brillo::Blob coefficients(roots);
+    brillo::Blob expected(rounds * block_size * roots);
+    brillo::Blob actual(expected.size());
+    std::unique_ptr<void, decltype(&free_rs_char)> rs(
+        init_rs_char(FEC_PARAMS(roots)), &free_rs_char);
+    ASSERT_NE(nullptr, rs.get());
+    ASSERT_TRUE(BuildFecGenerator(coefficients));
+
+    auto read = [&](uint64_t offset, std::span<uint8_t> buffer) {
+      memcpy(buffer.data(), input.data() + offset, buffer.size());
+      return true;
+    };
+    auto encode = [&](std::span<uint8_t> data,
+                      std::span<uint8_t> fec) {
+      encode_rs_char(rs.get(), data.data(), fec.data());
+    };
+    for (size_t round = 0; round < rounds; ++round) {
+      const FecRoundConfig config = {
+          .data_size = input.size(),
+          .input_offset = round * block_size,
+          .input_stride = rounds * block_size,
+          .codeword_count = block_size,
+          .rs_n = rs_n,
+          .fec_roots = roots,
+      };
+      ASSERT_TRUE(EncodeFecRound(config,
+                                 rs_blocks,
+                                 read_buffer,
+                                 std::span(expected).subspan(
+                                     round * block_size * roots),
+                                 read,
+                                 encode));
+    }
+    const FecRoundConfig batch_config = {
+        .data_size = input.size(),
+        .input_offset = 0,
+        .input_stride = rounds * block_size,
+        .codeword_count = rounds * block_size,
+        .rs_n = rs_n,
+        .fec_roots = roots,
+    };
+    ASSERT_TRUE(EncodeFecBatchPortable(batch_config,
+                                      coefficients,
+                                      batch_read_buffer,
+                                      parity,
+                                      actual,
+                                      read));
+    EXPECT_EQ(expected, actual);
+  }
+}
 
 class VerityWriterAndroidTest : public ::testing::Test {
  protected:
